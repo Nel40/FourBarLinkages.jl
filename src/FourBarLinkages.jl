@@ -70,7 +70,7 @@ function compute_start_pair()
 
     start_help = map(1:8) do i
         Dᵢ = [eqs.F[i], eqs.F[i+8]]
-        Gᵢ = [subs(f, eqs.xayb => xayb₀, eqs.γ=>Γ,eqs.γ̂=>Γ̂) for f in Dᵢ];
+        Gᵢ = [subs(f, eqs.xayb => xayb₀, eqs.γ=>Γ, eqs.γ̂=>Γ̂) for f in Dᵢ];
         first(solutions(solve(Gᵢ)))
     end
 
@@ -85,7 +85,7 @@ function compute_γ_γ̂(x, a, y, b, δ, x̂, â, ŷ, b̂, δ̂)
         Aⱼ = @SMatrix [(â-δ̂[j])*x (a-δ[j])*x̂; (b̂-δ̂[j])*y (b-δ[j])*ŷ]
         cⱼ = -@SVector [δ[j]*(â-x̂)+δ̂[j]*(a-x)-δ[j]*δ̂[j],
                        δ[j]*(b̂-ŷ)+δ̂[j]*(b-y)-δ[j]*δ̂[j]]
-        γⱼ, γ̂ⱼ = Aⱼ \ cⱼ
+        γⱼ, γ̂ⱼ = Aⱼ \ cⱼ
         γ[j] = γⱼ
         γ̂[j] = γ̂ⱼ
     end
@@ -105,9 +105,7 @@ function roberts_cognates(v, δ, δ̂)
     v₂ = SVector(xayb₂..., x̂âŷb̂₂..., γ₂..., γ̂₂...)
     v₁, v₂
 end
-# switch roles of (x,a) and (y,b)
-# We have the variable ordering x a y b x̂ â ŷ b̂
-# So we need to switch to y b x a ŷ b̂ x̂ â
+
 symmetry(s) = [[s[3],s[4],s[1],s[2],s[7],s[8],s[5],s[6]]; s[9:24]]
 
 compute_generic_solutions(;kwargs...) = compute_generic_solutions(compute_start_pair()...;kwargs...)
@@ -181,15 +179,14 @@ function four_bars(result, points; real_tol=1e-10)
 end
 
 function is_valid_loop_solution(r)
-    is_conjugated_pair(r[3], r[4], 1e-4) || return false
+    is_conjugated_pair(r[3], r[4], 1e-4) || return false
     abs(abs(r[1])-1) < 1e-4 && abs(abs(r[2]) - 1) < 1e-4
 end
-
 
 function loop_equations(F::FourBar)
     @unpack x, a, y, b = F
     x̂, â, ŷ, b̂ = conj.((x,a,y,b))
-    vars = @polyvar λ μ θ τ τ̂ # and offsets
+    vars = @polyvar λ μ θ τ τ̂
     [(x-a)*λ-x*θ-τ+a,
      (x̂-â)*θ-x̂*λ-(τ̂-â)*λ*θ,
      (y-b)*μ-y*θ-τ+b,
@@ -200,36 +197,42 @@ function trace_points(F::FourBar, λ₀, x₀; Δt = 1e-3, max_steps=20_000, acc
     loop, (λ, _) = loop_equations(F)
     ϕ = ϕ₀ = angle(λ₀)
     angles = [(cis(ϕ₀), x₀[1], x₀[2])]
-    μ₀, θ₀ = angle(x₀[1]), angle(x₀[2])
-    tracker = coretracker(SPHomotopy(loop, λ), [randn(ComplexF64, 4)]; accuracy=accuracy)
-    HC.init!(tracker, x₀, cis(ϕ), cis(ϕ+Δt))
-    x = current_x(tracker)
+    tracker = Tracker(SPHomotopy(loop, λ))
+    
+    # Modern HC tracker initialization and step tracking
+    retcode = track(tracker, x₀, cis(ϕ), cis(ϕ+Δt))
+    x = retcode.solution
     y = copy(x)
+    
     for i in 2:max_steps
-        retcode = track!(tracker, y, cis(ϕ), cis(ϕ+Δt))
+        retcode = track(tracker, y, cis(ϕ), cis(ϕ+Δt))
 
-        if retcode != HC.CoreTrackerStatus.success
-            @warn "PathTracker failed with $retcode"
+        if !is_success(retcode)
+            @warn "PathTracker failed with return code $(retcode.return_code)"
             break
         end
 
-        if is_valid_loop_solution(x)
+        y .= retcode.solution
+
+        if is_valid_loop_solution(y)
             ϕ += Δt
-            push!(angles, (cis(ϕ), x[1], x[2]))
-            y .= current_x(tracker)
+            push!(angles, (cis(ϕ), y[1], y[2]))
         else
-            # jump to different branch
             branch_solutions = solutions(solve([subs(f, λ => cis(ϕ)) for f in loop]))
-            y .= branch_solutions[last(findmax(norm.([s - y for s in branch_solutions])))]
+            if !isempty(branch_solutions)
+                y .= branch_solutions[last(findmax(norm.([s - y for s in branch_solutions])))]
+            end
             Δt = -Δt
             push!(angles, (cis(ϕ), y[1], y[2]))
         end
+        
         if ϕ > π
             ϕ -= 2π
         elseif ϕ < -π
             ϕ += 2π
         end
-        if abs(ϕ - ϕ₀) < 0.5Δt &&
+        
+        if abs(ϕ - ϕ₀) < 0.5*abs(Δt) &&
            abs(x₀[1] - y[1]) < 1e-3 &&
            abs(x₀[2] - y[2]) < 1e-3
                 break
@@ -242,11 +245,7 @@ function δ_angles_pairs(F::FourBar, δ)
     loop, (_, _, _, τ, τ̂) = loop_equations(F)
     pairs = Tuple{ComplexF64, NTuple{3, ComplexF64}}[]
     for δᵢ in δ
-        # do only 1:3 since overdetermined sometimes doesn't work
-        # I think the randomization is then "bad".
-        # Which seems to happen for these equations quite often.
         sols = solutions(solve([subs(f, τ => δᵢ, τ̂ => conj(δᵢ)) for f in loop][1:3]))
-        # filter out non physical solutions
         for (λ, μ, θ) in sols
             if isapprox(abs(λ), 1; atol=1e-6) &&
                isapprox(abs(μ), 1; atol=1e-6) &&
@@ -273,7 +272,6 @@ end
 function configurations(F::FourBar, coupler_points::Vector{ComplexF64}; kwargs...)
     δ = coupler_points[2:9] .- coupler_points[1]
     pairs = δ_angles_pairs(F, δ)
-    # by the computation is (λ, μ, θ) = (0,0,0) a valid angle configuration
     angles₁ = trace_points(F, 0.0, [1.0, 1.0, 0.0, 0im]; kwargs...)
     curves = [angles₁]
     pairs₂ = missed_coupler_points(pairs, angles₁)
@@ -285,8 +283,7 @@ function configurations(F::FourBar, coupler_points::Vector{ComplexF64}; kwargs..
     curves
 end
 
-
-to_point(z::ComplexF64) = Point2f0(reim(z)...)
+to_point(z::ComplexF64) = Point2f(reim(z)...)
 
 function four_bar_positions(F::FourBar, angles)
     A = to_point(F.A)
@@ -308,28 +305,27 @@ function compute_limits(positions)
     end
     w = (xmax - xmin)
     h = (ymax - ymin)
-    FRect(xmin - 0.1w, ymin-0.1h, 1.1w, 1.1h)
+    Rect(xmin - 0.1w, ymin-0.1h, 1.2w, 1.2h)
 end
 
 function fix_scene_limits!(scene, limits)
-    O = Point2f0(limits.origin...)
+    O = Point2f(limits.origin...)
     w, h = limits.widths
-    O1 = O + Point2f0(0,w)
-    O2 = O1 + Point2f0(h,0)
-    O3 = O + Point2f0(h,0)
-    Makie.lines!(scene, [O,O1,O2,O3, O], color = :transparent, show_axis=false);
+    O1 = O + Point2f(0,w)
+    O2 = O1 + Point2f(h,0)
+    O3 = O + Point2f(h,0)
+    Makie.lines!(scene, [O,O1,O2,O3, O], color = :transparent, axis = (show_axis = false,));
 end
 
 function static!(scene, F::FourBar, coupler_points; markersize=1.0)
     Makie.scatter!(scene, [to_point(F.A), to_point(F.B)], color=:BLACK,
-                markersize=markersize, marker='▲', show_axis=false)
+                markersize=markersize, marker='▲', axis = (show_axis = false,))
     if coupler_points !== nothing
         Makie.scatter!(scene, to_point.(coupler_points), marker=:x, markersize=markersize,
-            color=:INDIANRED, show_axis=false)
+            color=:INDIANRED, axis = (show_axis = false,))
     end
     scene
 end
-
 
 function animate(F::FourBar, coupler_points; Δt=1e-3, kwargs...)
     angles = configurations(F, coupler_points; Δt=Δt)
@@ -349,20 +345,15 @@ function animate(F::FourBar,
         filename::Union{String,Nothing}=nothing)
 
     positions = four_bar_positions(F, angles)
-    P = map(pos -> pos.P, positions)
-    #convert vectors to points
-    #plot Fourbar
     limits = compute_limits(positions);
     markersize = max(limits.widths...)/50
-    scene = Scene(limits=limits, resolution = (1500,1500), scale_plot=false);
-    fix_scene_limits!(scene, limits)
-
+    scene = Scene(resolution = (1500,1500));
+    update_cam!(scene, limits)
+    
     static!(scene, F, coupler_points; markersize=markersize)
-
-
     source, loop_closed_ref = add_mechanism!(scene, positions;
-            color=color,
-            show_axis=show_axis, markersize=markersize)
+            color=color, markersize=markersize)
+    
     itp = interpolate_curve(positions)
     N = seconds * fps
     if filename !== nothing
@@ -371,15 +362,7 @@ function animate(F::FourBar,
         end
     else
         display(scene)
-
-        if loop === false
-            nloops = 1
-        elseif loop === true
-            nloops = typemax(Int64)
-        else
-            nloops = loop::Int
-        end
-
+        nloops = loop === false ? 1 : (loop === true ? typemax(Int64) : loop::Int)
         for _ in 1:nloops
             for k in 0:N
                 push!(source, round(Int, itp(k/N)))
@@ -390,67 +373,6 @@ function animate(F::FourBar,
     end
 end
 
-
-
-function animate(F::FourBar,
-        angles1::Vector{NTuple{3,ComplexF64}},
-        angles2::Vector{NTuple{3,ComplexF64}},
-        coupler_points::Union{Nothing,Vector{ComplexF64}}=nothing;
-        show_axis=true,
-        color=:CADETBLUE,
-        color2=:DODGERBLUE,
-        fps=24, seconds=5,
-        loop::Union{Int,Bool} = false,
-        filename::Union{String,Nothing}=nothing)
-
-    positions1 = four_bar_positions(F, angles1)
-    positions2 = four_bar_positions(F, angles2)
-    limits = compute_limits([positions1; positions2])
-    markersize = max(limits.widths...) / 50
-
-    scene = Scene(limits=limits, resolution = (1500,1500), scale_plot=false);
-
-    # Draw mechanism ankers and coupler points
-    static!(scene, F, coupler_points; markersize=markersize)
-
-    source1, loop_closed_ref1 = add_mechanism!(scene, positions1; show_axis=show_axis,
-                color=color, markersize=markersize)
-    source2, loop_closed_ref2 = add_mechanism!(scene, positions2;
-                color=color2, show_axis=show_axis, markersize=markersize)
-
-
-    itp1 = interpolate_curve(positions1)
-    itp2 = interpolate_curve(positions2)
-
-    N = seconds * fps
-    if filename !== nothing
-        record(scene, filename, 1:N; framerate=fps) do k
-            push!(source1, round(Int, itp1(k/N)))
-            push!(source2, round(Int, itp2(k/N)))
-        end
-    else
-        display(scene)
-        if loop === false
-            nloops = 1
-        elseif loop === true
-            nloops = typemax(Int64)
-        else
-            nloops = loop::Int
-        end
-
-        for _ in 1:nloops
-            for k in 0:N
-                push!(source1, round(Int, itp1(k/N)))
-                push!(source2, round(Int, itp2(k/N)))
-                sleep(1/fps)
-            end
-            loop_closed_ref1[] = true
-            loop_closed_ref2[] = true
-        end
-    end
-end
-
-
 function interpolate_curve(pos)
     n = length(pos)
     partials = [0.0]
@@ -459,34 +381,24 @@ function interpolate_curve(pos)
         l += norm(pos[i].P - pos[i-1].P)
         push!(partials, l)
     end
-    # normalize partials to length 1
     partials ./= partials[end]
-    itp = interpolate((partials,), 1:n, Gridded(Linear()))
-    itp
+    interpolate((partials,), 1:n, Gridded(Linear()))
 end
 
-function add_mechanism!(scene, positions; color=:CADETBLUE, markersize=1.0, show_axis=show_axis)
+function add_mechanism!(scene, positions; color=:CADETBLUE, markersize=1.0)
     loop_closed = Ref(false)
     source = Node(1)
     P = map(pos -> pos.P, positions)
     curve_at(t) = loop_closed[] ? (@view P[1:end]) : view(P, 1:t)
-    if show_axis == false
-        Makie.lines!(scene, P, color = :transparent, show_axis=show_axis);
-    end
-    Makie.lines!(scene, lift(curve_at, source),
-                color=color, linewidth=5, show_axis=show_axis);
+    
+    Makie.lines!(scene, lift(curve_at, source), color=color, linewidth=5)
     fourbar_at = t -> begin
         A, B, C, D, Pᵢ = positions[t]
         [A,C,Pᵢ,D,B,D,C]
     end
-    lines!(scene, lift(fourbar_at, source), color=:black,
-                linewidth = 3, show_axis=show_axis)
-    scatter!(scene, lift(i -> [P[i]], source), color=color,
-        markersize=0.5markersize,
-        show_axis=show_axis)
-    scatter!(scene, lift(i -> [positions[i].D, positions[i].C], source), color=:black,
-        markersize=0.25markersize,
-        show_axis=show_axis)
+    lines!(scene, lift(fourbar_at, source), color=:black, linewidth = 3)
+    scatter!(scene, lift(i -> [P[i]], source), color=color, markersize=0.5markersize)
+    scatter!(scene, lift(i -> [positions[i].D, positions[i].C], source), color=:black, markersize=0.25markersize)
     source, loop_closed
 end
 
