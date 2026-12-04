@@ -17,3 +17,7 @@ Parameters = "d96e819e-fc66-5662-9728-84c9c7592b0a"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 StaticPolynomials = "62e018b1-6e46-5407-a5a7-97d4fbcae734"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[compat]
+HomotopyContinuation = "2"
+julia = "1.6"
